@@ -84,7 +84,24 @@ for i in "${patch_files[@]}"; do
             echo "[-] KernelSU have no ksu_handle_sys_read, Skipped."
 
         elif grep -rq --include="*.c" --include="*.h" "ksu_handle_sys_read" "drivers/kernelsu/" >/dev/null 2>&1; then
-            if grep -rq --include="*.c" --include="*.h" "ksu_init_rc_hook" "drivers/kernelsu/" >/dev/null 2>&1; then
+            if grep -rqE --include="*.c" "void[[:space:]]+ksu_handle_sys_read[[:space:]]*\([[:space:]]*unsigned[[:space:]]+int[[:space:]]+fd[[:space:]]*\)" "drivers/kernelsu/" >/dev/null 2>&1; then
+                echo "[+] Detected 1-arg void ksu_handle_sys_read(unsigned int fd)"
+                if grep -rq --include="*.c" --include="*.h" "ksu_init_rc_hook" "drivers/kernelsu/" >/dev/null 2>&1; then
+                    sed -i '/SYSCALL_DEFINE3(read, unsigned int, fd, char __user \*, buf, size_t, count)/i\#ifdef CONFIG_KSU\nextern bool ksu_init_rc_hook __read_mostly;\nextern __attribute__((cold)) void ksu_handle_sys_read(unsigned int fd);\n#endif\n' fs/read_write.c
+                    if [ "$FIRST_VERSION" -lt 5 ] && [ "$SECOND_VERSION" -lt 19 ]; then
+                        sed -i '0,/if (f\.file) {/{s/if (f\.file) {/\n#ifdef CONFIG_KSU\n\tif (unlikely(ksu_init_rc_hook))\n\t\tksu_handle_sys_read(fd);\n#endif\n\tif (f.file) {/}' fs/read_write.c
+                    else
+                        sed -i '/return ksys_read(fd, buf, count);/i\#ifdef CONFIG_KSU\n\tif (unlikely(ksu_init_rc_hook))\n\t\tksu_handle_sys_read(fd);\n#endif' fs/read_write.c
+                    fi
+                else
+                    sed -i '/SYSCALL_DEFINE3(read, unsigned int, fd, char __user \*, buf, size_t, count)/i\#ifdef CONFIG_KSU\nextern bool ksu_vfs_read_hook __read_mostly;\nextern __attribute__((cold)) void ksu_handle_sys_read(unsigned int fd);\n#endif\n' fs/read_write.c
+                    if [ "$FIRST_VERSION" -lt 5 ] && [ "$SECOND_VERSION" -lt 19 ]; then
+                        sed -i '0,/if (f\.file) {/{s/if (f\.file) {/\n#ifdef CONFIG_KSU\n\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_sys_read(fd);\n#endif\n\tif (f.file) {/}' fs/read_write.c
+                    else
+                        sed -i '/return ksys_read(fd, buf, count);/i\#ifdef CONFIG_KSU\n\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_sys_read(fd);\n#endif' fs/read_write.c
+                    fi
+                fi
+            elif grep -rq --include="*.c" --include="*.h" "ksu_init_rc_hook" "drivers/kernelsu/" >/dev/null 2>&1; then
                 sed -i '/SYSCALL_DEFINE3(read, unsigned int, fd, char __user \*, buf, size_t, count)/i\#ifdef CONFIG_KSU\nextern bool ksu_init_rc_hook __read_mostly;\nextern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd,\n\t\t\t\tchar __user **buf_ptr, size_t *count_ptr);\n#endif\n' fs/read_write.c
 
                 if [ "$FIRST_VERSION" -lt 5 ] && [ "$SECOND_VERSION" -lt 19 ]; then
@@ -338,6 +355,9 @@ extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void 
     kernel/sys.c)
         if grep -rq --include="*.c" --include="*.h" "ksu_handle_setresuid_cred" "drivers/kernelsu/" >/dev/null 2>&1; then
             echo "[-] KernelSU needn't ksu_handle_setresuid, Skipped."
+
+        elif grep -rq "task_fix_setuid" "drivers/kernelsu/hook/lsm_hooks.c" >/dev/null 2>&1; then
+            echo "[-] KernelSU hooks task_fix_setuid via lsm_hooks.c (avoids double/mismatched 3-arg call), Skipped."
 
         elif grep -rq --include="*.c" --include="*.h" "ksu_handle_setresuid" "drivers/kernelsu/" >/dev/null 2>&1; then
 

@@ -4,12 +4,11 @@ Type: Stable
 
 Changelog R2.0 :
 
-_• Upgrade KernelSU-Next driver from legacy (v3.2.0) to v3.3.0 (latest stable)._
-_• Auto-detect KSU_VERSION from git commit count (no more hardcoded 33129)._
-_• Now compatible with KernelSU-Next Manager v3.3.0 official (selinux_hide, allowlist refactor, strncpy removal, symbol resolver improvements)._
-_• SELinux compat patch updated for v3.3.0 driver changes (selinux_hide + attr/current detection)._
-_• ksuver_override in supercall.c now auto-patched to match detected version._
-_• Release notes now show actual KSU_VERSION in GitHub Release body._
+_• Upgrade KernelSU-Next driver from legacy (v3.2.0) to latest legacy HEAD (v3.4.2 compatible)._
+_• Auto-detect KSU_VERSION from git commit count with automatic manager minimum floor (33355)._
+_• Now fully compatible with KernelSU-Next Manager v3.4.2 official (selinux_hide, allowlist refactor, symbol resolver improvements)._
+_• Updated SELinux compat and Zygisk sepolicy boot injection rules for 4.4 stability._
+_• Release notes now report actual KSU_VERSION in GitHub Release body._
 
 Changelog R1.0 :
 

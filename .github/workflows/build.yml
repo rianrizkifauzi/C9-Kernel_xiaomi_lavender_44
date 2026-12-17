@@ -24,7 +24,7 @@ on:
         required: true
         default: 'KernelSU-Next/KernelSU-Next'
       ksun_branch:
-        description: 'KernelSU tag/branch. legacy = rolling non-GKI branch (REQUIRED for non-GKI 4.4 + latest Manager, per KSU-Next dev) | v3.3.0 = GKI stable (breaks non-GKI hook) | v3.2.0 = previous.'
+        description: 'KernelSU tag/branch. legacy = rolling non-GKI branch (REQUIRED for non-GKI 4.4 + latest Manager v3.4.2+) | v3.4.2 = GKI stable (breaks non-GKI hook).'
         required: true
         default: 'legacy'
       ksun_commit:
@@ -84,7 +84,7 @@ on:
       kernel_relver:
         description: 'Kernel release version (San-Kernel style, e.g. R1.0, R1.1.101)'
         required: false
-        default: 'R1.2'
+        default: 'R2.0'
       enable_lto:
         description: 'LTO mode (off=no LTO, thin=ThinLTO parallel, full=Full LTO max optimize). WARNING: full LTO needs 16GB+ RAM and 2-3x build time.'
         required: false
@@ -1015,20 +1015,19 @@ jobs:
           if [ -f "$KBUILD_FILE" ]; then
             # Read the actual git tag/commit count from KSU repo
             cd "${KSU_DIR}"
-            KSU_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v3.4.0")
-            KSU_COMMIT_COUNT=$(git rev-list --count HEAD 2>/dev/null || echo "1000")
+            KSU_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v3.4.2")
+            KSU_COMMIT_COUNT=$(git rev-list --count HEAD 2>/dev/null || echo "0")
             cd ..
 
-            # Auto-detect KSU_VERSION from git commit count.
-            # This ensures kernel driver version matches whatever Manager APK
-            # the user installs (v3.2.0=33129, v3.3.0=~33400+, etc).
-            # Shamiko and strict modules check: kernel KSU_VERSION == ksud version.
-            FORCED_VERSION=${KSU_COMMIT_COUNT}
-            # Compatibility floor: KSU-Next Manager v3.3.0 = versionCode 33214.
-            # If the (pinned/legacy) driver reports a lower commit count, spoof up
-            # to 33214 so the LATEST manager accepts the driver ("Working").
-            MGR_MIN=33294
-            if ! echo "$FORCED_VERSION" | grep -Eq '^[0-9]+$'; then FORCED_VERSION=$MGR_MIN; fi
+            # Auto-detect KSU_VERSION using legacy Kbuild formula: 30000 + commit_count + 289.
+            # Enforce floor for KernelSU-Next Manager v3.4.2 (versionCode 33355) so latest
+            # Manager accepts the driver ("Working") without downgrading newer commit counts.
+            if echo "$KSU_COMMIT_COUNT" | grep -Eq '^[0-9]+$' && [ "$KSU_COMMIT_COUNT" -gt 0 ]; then
+              FORCED_VERSION=$((30000 + KSU_COMMIT_COUNT + 289))
+            else
+              FORCED_VERSION=0
+            fi
+            MGR_MIN=33355
             if [ "$FORCED_VERSION" -lt "$MGR_MIN" ]; then
               echo "  Driver version $FORCED_VERSION < manager floor $MGR_MIN -> spoofing to $MGR_MIN"
               FORCED_VERSION=$MGR_MIN
@@ -1068,12 +1067,12 @@ jobs:
             fi
           fi
 
-      - name: Patch KSU UAPI version for Manager v3.3.0 compat
+      - name: Patch KSU UAPI version for Manager v3.4.2 compat
         if: ${{ inputs.pre_patched_kernel != 'true' }}
         working-directory: kernel_source
         run: |
           set -e
-          echo "=== Patch UAPI version into KSU source ==="
+          echo "=== Verify/Patch UAPI version into KSU source ==="
 
           KSU_KERNEL_DIR=""
           for cand in "${KSU_DIR}/kernel" "drivers/kernelsu"; do
@@ -1094,29 +1093,39 @@ jobs:
             if [ -f "$d" ]; then DISPATCH="$d"; break; fi
           done
 
+          # Modern KernelSU-Next legacy branch already ships UAPI v6, uapi_version field,
+          # _IOR KSU_IOCTL_GET_INFO, and KSU_IOCTL_GET_INFO_LEGACY. Never downgrade it.
+          if [ -n "$UAPI_HEADER" ] && grep -q "KERNEL_SU_UAPI_VERSION" "$UAPI_HEADER" && grep -q "KSU_IOCTL_GET_INFO_LEGACY" "$UAPI_HEADER"; then
+            echo "  ✅ Native UAPI already present in $UAPI_HEADER:"
+            grep -E "KERNEL_SU_UAPI_VERSION|KSU_IOCTL_GET_INFO" "$UAPI_HEADER" | head -6
+            if [ -n "$DISPATCH" ]; then
+              echo "  ✅ dispatch.c GET_INFO handlers:"
+              grep -n "KSU_IOCTL_GET_INFO" "$DISPATCH" | head -6
+            fi
+            exit 0
+          fi
+
           python3 << 'PYEOF'
           import sys, re, os
 
           uapi = os.environ.get('UAPI_HEADER', '')
           dispatch = os.environ.get('DISPATCH', '')
 
-          # ============ PATCH supercall.h ============
+          # ============ FALLBACK PATCH supercall.h (older pinned commits) ============
           if uapi and os.path.isfile(uapi):
               with open(uapi, 'r') as f:
                   content = f.read()
 
               modified = False
 
-              # 1. Add KERNEL_SU_UAPI_VERSION constant
               if 'KERNEL_SU_UAPI_VERSION' not in content:
                   content = content.replace(
                       '#define __KSU_UAPI_SUPERCALL_H',
-                      '#define __KSU_UAPI_SUPERCALL_H\n\n// UAPI version for Manager compat\nstatic const __u32 KERNEL_SU_UAPI_VERSION = 4;',
+                      '#define __KSU_UAPI_SUPERCALL_H\n\n// UAPI version for Manager compat\nstatic const __u32 KERNEL_SU_UAPI_VERSION = 6;',
                   )
-                  print(f'  ✅ Added KERNEL_SU_UAPI_VERSION=4 to {uapi}')
+                  print(f'  ✅ Added KERNEL_SU_UAPI_VERSION=6 to {uapi}')
                   modified = True
 
-              # 2. Add uapi_version field to ksu_get_info_cmd
               if 'uapi_version' not in content:
                   content = content.replace(
                       '__u32 features; /* Output: max feature ID supported */',
@@ -1125,14 +1134,9 @@ jobs:
                   print(f'  ✅ Added uapi_version field to ksu_get_info_cmd')
                   modified = True
 
-              # 3. Fix KSU_IOCTL_GET_INFO to use _IOR with struct size
-              #    Old: _IOC(_IOC_READ, 'K', 2, 0) — size=0
-              #    New: _IOR('K', 2, struct ksu_get_info_cmd) — size=16
-              #    Manager v3.3.0 sends the new one, so we MUST match.
               old_get_info = "_IOC(_IOC_READ, 'K', 2, 0)"
               new_get_info = "_IOR('K', 2, struct ksu_get_info_cmd)"
               if old_get_info in content and new_get_info not in content:
-                  # Rename old to LEGACY, add new as primary
                   content = content.replace(
                       "static const __u32 KSU_IOCTL_GET_INFO = " + old_get_info + ";",
                       "static const __u32 KSU_IOCTL_GET_INFO = " + new_get_info + ";\n"
@@ -1150,14 +1154,13 @@ jobs:
           else:
               print(f'  ⚠️  uapi header not found: {uapi}')
 
-          # ============ PATCH dispatch.c ============
+          # ============ FALLBACK PATCH dispatch.c (older pinned commits) ============
           if dispatch and os.path.isfile(dispatch):
               with open(dispatch, 'r') as f:
                   content = f.read()
 
               modified = False
 
-              # 1. Add uapi_version assignment in do_get_info
               if 'uapi_version' not in content:
                   content = content.replace(
                       'cmd.features = KSU_FEATURE_MAX;',
@@ -1166,97 +1169,26 @@ jobs:
                   print(f'  ✅ Added uapi_version assignment in do_get_info')
                   modified = True
 
-              # 2. Register legacy ioctl handler so both old+new ioctl numbers work
               if 'KSU_IOCTL_GET_INFO_LEGACY' not in content:
-                  # Add legacy handler entry right after the GET_INFO entry
-                  old_entry = (
-                      '{\n'
-                      '        .cmd = KSU_IOCTL_GET_INFO,\n'
-                      '        .name = "GET_INFO",\n'
-                      '        .handler = do_get_info,\n'
-                      '        .perm_check = always_allow\n'
-                      '    },'
-                  )
-                  new_entry = (
-                      '{\n'
-                      '        .cmd = KSU_IOCTL_GET_INFO,\n'
-                      '        .name = "GET_INFO",\n'
-                      '        .handler = do_get_info,\n'
-                      '        .perm_check = always_allow\n'
-                      '    },\n'
-                      '    {\n'
-                      '        .cmd = KSU_IOCTL_GET_INFO_LEGACY,\n'
-                      '        .name = "GET_INFO_LEGACY",\n'
-                      '        .handler = do_get_info,\n'
-                      '        .perm_check = always_allow\n'
-                      '    },'
-                  )
-                  if old_entry in content:
-                      content = content.replace(old_entry, new_entry)
-                      print(f'  ✅ Added KSU_IOCTL_GET_INFO_LEGACY handler (exact match)')
+                  pattern = r'(\.cmd\s*=\s*KSU_IOCTL_GET_INFO\b.*?\.perm_check\s*=\s*always_allow\s*\n\s*\},)'
+                  repl = (r'\1\n    {\n        .cmd = KSU_IOCTL_GET_INFO_LEGACY,\n'
+                          r'        .name = "GET_INFO_LEGACY",\n'
+                          r'        .handler = do_get_info,\n'
+                          r'        .perm_check = always_allow\n    },')
+                  new_content = re.sub(pattern, repl, content, count=1, flags=re.DOTALL)
+                  if new_content != content:
+                      content = new_content
+                      print(f'  ✅ Added KSU_IOCTL_GET_INFO_LEGACY handler')
                       modified = True
                   else:
-                      # Try tab-indented variant
-                      old_tab = (
-                          '{\n'
-                          '\t\t.cmd = KSU_IOCTL_GET_INFO,\n'
-                          '\t\t.name = "GET_INFO",\n'
-                          '\t\t.handler = do_get_info,\n'
-                          '\t\t.perm_check = always_allow\n'
-                          '\t},'
-                      )
-                      new_tab = (
-                          '{\n'
-                          '\t\t.cmd = KSU_IOCTL_GET_INFO,\n'
-                          '\t\t.name = "GET_INFO",\n'
-                          '\t\t.handler = do_get_info,\n'
-                          '\t\t.perm_check = always_allow\n'
-                          '\t},\n'
-                          '\t{\n'
-                          '\t\t.cmd = KSU_IOCTL_GET_INFO_LEGACY,\n'
-                          '\t\t.name = "GET_INFO_LEGACY",\n'
-                          '\t\t.handler = do_get_info,\n'
-                          '\t\t.perm_check = always_allow\n'
-                          '\t},'
-                      )
-                      if old_tab in content:
-                          content = content.replace(old_tab, new_tab)
-                          print(f'  ✅ Added KSU_IOCTL_GET_INFO_LEGACY handler (tab match)')
-                          modified = True
-                      else:
-                          # Fallback: just insert line after GET_INFO handler via regex
-                          import re
-                          pattern = r'(\.cmd\s*=\s*KSU_IOCTL_GET_INFO\b.*?\.perm_check\s*=\s*always_allow\s*\n\s*\},)'
-                          repl = (r'\1\n    {\n        .cmd = KSU_IOCTL_GET_INFO_LEGACY,\n'
-                                  r'        .name = "GET_INFO_LEGACY",\n'
-                                  r'        .handler = do_get_info,\n'
-                                  r'        .perm_check = always_allow\n    },')
-                          new_content = re.sub(pattern, repl, content, count=1, flags=re.DOTALL)
-                          if new_content != content:
-                              content = new_content
-                              print(f'  ✅ Added KSU_IOCTL_GET_INFO_LEGACY handler (regex)')
-                              modified = True
-                          else:
-                              print(f'  ⚠️  Could not find GET_INFO handler entry to duplicate')
+                      print(f'  ⚠️  Could not find GET_INFO handler entry to duplicate')
 
               if modified:
                   with open(dispatch, 'w') as f:
                       f.write(content)
-              else:
-                  print('  dispatch.c already fully patched')
-          else:
-              print(f'  ⚠️  dispatch.c not found: {dispatch}')
           PYEOF
 
-          echo "  === UAPI patch complete ==="
-
-          # === IOCTL remap for manager v3.4.0 (sends _IOR with struct size) ===
-          DISPATCH=$(find . -name "dispatch.c" -path "*/supercall/*" -type f 2>/dev/null | head -1)
-          if [ -f "$DISPATCH" ] && ! grep -q "remap new-style" "$DISPATCH"; then
-            echo "aW1wb3J0IHN5cwpmID0gc3lzLmFyZ3ZbMV0Kd2l0aCBvcGVuKGYpIGFzIGZoOgogICAgc3JjID0gZmgucmVhZCgpCnRhcmdldCA9ICJsb25nIGtzdV9zdXBlcmNhbGxfaGFuZGxlX2lvY3RsKHVuc2lnbmVkIGludCBjbWQsIHZvaWQgX191c2VyICphcmdwKVxue1xuXHRpbnQgaTsiCmluamVjdCA9ICJcblxuXHQvKiByZW1hcCBuZXctc3R5bGUgR0VUX0lORk8gaW9jdGwgKHdpdGggc3RydWN0IHNpemUpIHRvIGxlZ2FjeSBoYW5kbGVyICovXG5cdGlmIChfSU9DX1RZUEUoY21kKSA9PSAnSycgJiYgX0lPQ19OUihjbWQpID09IDIgJiYgKF9JT0NfRElSKGNtZCkgJiBfSU9DX1JFQUQpKVxuXHRcdHJldHVybiBkb19nZXRfaW5mbyhhcmdwKTsiCmlmIHRhcmdldCBpbiBzcmM6CiAgICBzcmMgPSBzcmMucmVwbGFjZSh0YXJnZXQsIHRhcmdldCArIGluamVjdCkKICAgIHdpdGggb3BlbihmLCAidyIpIGFzIGZoOgogICAgICAgIGZoLndyaXRlKHNyYykKICAgIHByaW50KCIgIEluamVjdGVkIElPQ1RMIHJlbWFwIGludG8ga3N1X3N1cGVyY2FsbF9oYW5kbGVfaW9jdGwiKQplbHNlOgogICAgcHJpbnQoIiAgV0FSTklORzogaGFuZGxlciBwYXR0ZXJuIG5vdCBmb3VuZCBpbiAiICsgZikK" | base64 -d | python3 - "$DISPATCH"
-          fi
-          echo "  === Verify IOCTL remap ==="
-          grep -A10 "ksu_supercall_handle_ioctl" "$DISPATCH" | head -14
+          echo "  === UAPI check/patch complete ==="
 
       - name: Fix KSU-Next SELinux compat for kernel 4.4
         if: ${{ inputs.pre_patched_kernel != 'true' }}
@@ -1342,6 +1274,8 @@ jobs:
           #include <linux/init.h>
           void __init ksu_selinux_hide_init(void) {}
           void __exit ksu_selinux_hide_exit(void) {}
+          void ksu_selinux_hide_handle_second_stage(void) {}
+          void ksu_selinux_hide_handle_post_fs_data(void) {}
           STUB_EOF
               sed -i 's/^          //' "$SH"
               echo "✅ Stubbed selinux_hide.c at $SH"
@@ -2035,9 +1969,9 @@ jobs:
           KSUN_TAG="${{ inputs.ksun_branch }}"
           # For 'legacy' branch, find latest legacy release tag
           if [ "$KSUN_TAG" = "legacy" ] || [ "$KSUN_TAG" = "head" ]; then
-            # FORCE v3.4.0 - v3.3.0 ksud cant mount modules properly
-            KSUN_TAG="v3.4.0"
-            echo "  Forced KSUN tag: ${KSUN_TAG} (v3.4.0 ksud for module mount fix)"
+            # FORCE v3.4.2 - matches latest KernelSU-Next Manager v3.4.2
+            KSUN_TAG="v3.4.2"
+            echo "  Forced KSUN tag: ${KSUN_TAG} (v3.4.2 ksud for latest manager compat)"
           fi
           # Try downloading ksud from release, fallback to latest
           KSUD_URL="https://github.com/${{ inputs.ksun_repo }}/releases/download/${KSUN_TAG}/ksud-aarch64-linux-android"
@@ -2222,7 +2156,7 @@ jobs:
             _• Bump to Linux ${{ env.KERNEL_VERSION }} (CIP-LTS)._
             _• Base on `${{ inputs.kernel_repo }}@${{ inputs.kernel_branch }}` (`${{ env.KERNEL_SHA }}`)._
             _• Integrate KernelSU-Next (`${{ inputs.ksun_branch }}` @ `${{ env.KSUN_VERSION }}`, KSU_VERSION=${{ env.FORCED_KSU_VERSION }})._
-            _• Apply manual hooks from kucingoranye/kernel_patches (execveat, stat, faccessat, vfs_read, sys_reboot, selinux NNP bypass)._
+            _• Apply manual hooks via `${{ inputs.hook_strategy }}` (execveat, stat, faccessat, sys_read, sys_reboot, selinux NNP bypass)._
             _• Backport `path_umount` from kernel 5.10.9 by backslashxx (KSUN driver requirement)._
             _• AnyKernel3 flashable zip with C9 banner._
             _• Build identity: JorianPonomaref@lavender44-actions._
@@ -2230,12 +2164,10 @@ jobs:
 
             Tested on:
             _• Xiaomi Redmi Note 7 (Lavender / SDM660)._
-            _• Android 11 / crDroid 7.x base ROM._
-            _• KernelSU-Next Manager v3.3.0 (KSU_VERSION=${{ env.FORCED_KSU_VERSION }}) → Working._
-            _• Zygisk Next latest → daemon running, both zygote injected._
+            _• Target Manager: KernelSU-Next Manager v3.4.2 (KSU_VERSION=${{ env.FORCED_KSU_VERSION }})._
 
-            Full changelog : [CHANGELOG.md](https://github.com/rianrizkifauzi/C9-Kernel_xiaomi_lavender_419/blob/main/CHANGELOG.md)
-            Build pipeline : [Run #${{ github.run_number }}](https://github.com/rianrizkifauzi/C9-Kernel_xiaomi_lavender_419/actions/runs/${{ github.run_id }})
+            Full changelog : [CHANGELOG.md](https://github.com/rianrizkifauzi/C9-Kernel_xiaomi_lavender_44/blob/main/CHANGELOG.md)
+            Build pipeline : [Run #${{ github.run_number }}](https://github.com/rianrizkifauzi/C9-Kernel_xiaomi_lavender_44/actions/runs/${{ github.run_id }})
 
             Flash via TWRP / OFOX. Backup boot partition before flashing.
           files: ${{ env.OUTZIP }}

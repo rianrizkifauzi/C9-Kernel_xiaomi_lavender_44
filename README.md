@@ -14,7 +14,7 @@ Automated GitHub Actions builder untuk **C9 Custom Kernel** — Linux 4.4.x untu
 | Field | Value |
 |---|---|
 | Codename | `Phoenix` |
-| Version | `R1.0` |
+| Version | `R2.0` |
 | Device | Xiaomi Redmi Note 7 (lavender) |
 | SoC | Qualcomm SDM660 |
 | Boot type | A-only (single boot partition) |
@@ -22,8 +22,7 @@ Automated GitHub Actions builder untuk **C9 Custom Kernel** — Linux 4.4.x untu
 | Base source | [kucingoranye/android_kernel_xiaomi_sdm660_44](https://github.com/kucingoranye/android_kernel_xiaomi_sdm660_44) `manual-hook-rksu-ksun` |
 | Toolchain | [Proton Clang](https://github.com/kdrag0n/proton-clang) |
 | Linker | GNU ld (ld.lld unstable on 4.4) |
-| Root | KernelSU-Next legacy branch |
-| KSU_VERSION | 33129 |
+| Root | KernelSU-Next legacy branch (v3.4.2 compatible) |
 | Hooks | Pre-patched manual hook in source branch (rebased from [kucingoranye/kernel_patches](https://github.com/kucingoranye/kernel_patches) kernel-4.4_4.9) |
 
 ---
