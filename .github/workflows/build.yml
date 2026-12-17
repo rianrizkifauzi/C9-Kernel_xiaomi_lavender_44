@@ -1093,10 +1093,14 @@ jobs:
             if [ -f "$d" ]; then DISPATCH="$d"; break; fi
           done
 
-          # Modern KernelSU-Next legacy branch already ships UAPI v6, uapi_version field,
-          # _IOR KSU_IOCTL_GET_INFO, and KSU_IOCTL_GET_INFO_LEGACY. Never downgrade it.
+          # KernelSU-Next Manager v3.4.2 + ksud v3.4.2 use UAPI v5, whereas rolling
+          # legacy branch bumped KERNEL_SU_UAPI_VERSION to 6 ahead of Manager release.
+          # Align KERNEL_SU_UAPI_VERSION to 5 so Manager v3.4.2 and ksud v3.4.2 work
+          # cleanly without UAPI mismatch warnings (all UAPI 5 ioctls are identical).
           if [ -n "$UAPI_HEADER" ] && grep -q "KERNEL_SU_UAPI_VERSION" "$UAPI_HEADER" && grep -q "KSU_IOCTL_GET_INFO_LEGACY" "$UAPI_HEADER"; then
-            echo "  ✅ Native UAPI already present in $UAPI_HEADER:"
+            sed -i 's/#define KERNEL_SU_UAPI_VERSION.*/#define KERNEL_SU_UAPI_VERSION 5/' "$UAPI_HEADER"
+            sed -i 's/static const __u32 KERNEL_SU_UAPI_VERSION.*/static const __u32 KERNEL_SU_UAPI_VERSION = 5;/' "$UAPI_HEADER"
+            echo "  ✅ Native UAPI present and aligned to UAPI v5 for Manager v3.4.2 in $UAPI_HEADER:"
             grep -E "KERNEL_SU_UAPI_VERSION|KSU_IOCTL_GET_INFO" "$UAPI_HEADER" | head -6
             if [ -n "$DISPATCH" ]; then
               echo "  ✅ dispatch.c GET_INFO handlers:"
@@ -1121,9 +1125,9 @@ jobs:
               if 'KERNEL_SU_UAPI_VERSION' not in content:
                   content = content.replace(
                       '#define __KSU_UAPI_SUPERCALL_H',
-                      '#define __KSU_UAPI_SUPERCALL_H\n\n// UAPI version for Manager compat\nstatic const __u32 KERNEL_SU_UAPI_VERSION = 6;',
+                      '#define __KSU_UAPI_SUPERCALL_H\n\n// UAPI version for Manager v3.4.2 compat\nstatic const __u32 KERNEL_SU_UAPI_VERSION = 5;',
                   )
-                  print(f'  ✅ Added KERNEL_SU_UAPI_VERSION=6 to {uapi}')
+                  print(f'  ✅ Added KERNEL_SU_UAPI_VERSION=5 to {uapi}')
                   modified = True
 
               if 'uapi_version' not in content:
