@@ -1291,6 +1291,173 @@ jobs:
             echo "Kernel >= 4.19 — keeping original selinux_hide.c"
           fi
 
+      - name: Fix kernel 4.4 SELinux AVC seqno, atomic mutation & policy_rwlock
+        if: ${{ inputs.pre_patched_kernel != 'true' }}
+        working-directory: kernel_source
+        run: |
+          set -e
+          echo "=== Fix kernel 4.4 SELinux AVC seqno, atomic mutation & policy_rwlock ==="
+          KV_MAJOR=$(echo "${KERNEL_VERSION}" | cut -d. -f1)
+          KV_MINOR=$(echo "${KERNEL_VERSION}" | cut -d. -f2)
+
+          if [ "$KV_MAJOR" -gt 4 ] || ([ "$KV_MAJOR" -eq 4 ] && [ "$KV_MINOR" -ge 19 ]); then
+            echo "  Kernel >= 4.19 — skipping 4.4 SELinux fixes"
+            exit 0
+          fi
+
+          RULES_C=""
+          for cand in "${KSU_DIR}/kernel/selinux/rules.c" "drivers/kernelsu/selinux/rules.c"; do
+            if [ -f "$cand" ]; then RULES_C="$cand"; break; fi
+          done
+          if [ -z "$RULES_C" ]; then
+            echo "::error::KSU rules.c not found!"
+            exit 1
+          fi
+
+          RULES_C="$RULES_C" python3 << 'PYEOF'
+          import os, re, sys
+
+          def ensure_includes(text, includes):
+              missing = [inc for inc in includes if inc not in text]
+              if not missing:
+                  return text
+              anchor = '#include <linux/errno.h>\n'
+              block = ''.join(f'{inc}\n' for inc in missing)
+              if anchor in text:
+                  return text.replace(anchor, anchor + block, 1)
+              return block + text
+
+          # 1. security/selinux/ss/services.c: export policy_rwlock and latest_granting
+          # - Exporting policy_rwlock lets Kbuild enable KSU_COMPAT_HAS_EXPORTED_POLICY_RWLOCK
+          #   so handle_sepolicy()/apply_kernelsu_rules() avoid stop_machine().
+          # - Exporting latest_granting lets reset_avc_cache() stay synchronized with avd_init()
+          #   instead of spamming "SELinux: avc: seqno 1 < latest_notif 2" and breaking AVC caching.
+          svc_path = 'security/selinux/ss/services.c'
+          with open(svc_path, 'r') as f:
+              svc = f.read()
+
+          if 'static DEFINE_RWLOCK(policy_rwlock);' in svc:
+              svc = svc.replace('static DEFINE_RWLOCK(policy_rwlock);', 'DEFINE_RWLOCK(policy_rwlock);', 1)
+          elif not re.search(r'^DEFINE_RWLOCK\(policy_rwlock\);', svc, re.M):
+              sys.exit(f'ERROR: policy_rwlock definition not found in {svc_path}')
+
+          if 'static u32 latest_granting;' in svc:
+              svc = svc.replace('static u32 latest_granting;', 'u32 latest_granting;', 1)
+          elif not re.search(r'^u32 latest_granting;', svc, re.M):
+              sys.exit(f'ERROR: latest_granting definition not found in {svc_path}')
+
+          with open(svc_path, 'w') as f:
+              f.write(svc)
+          print(f'  ✅ Patched {svc_path} (exported policy_rwlock & latest_granting)')
+
+          # 2. security/selinux/ss/hashtab.c: prevent cond_resched() & GFP_KERNEL while atomic
+          # add_type() calls symtab_insert() -> hashtab_insert() under policy_rwlock/stop_machine.
+          ht_path = 'security/selinux/ss/hashtab.c'
+          with open(ht_path, 'r') as f:
+              ht = f.read()
+
+          ht = ensure_includes(ht, ['#include <linux/preempt.h>', '#include <linux/irqflags.h>'])
+          if 'if (!in_atomic() && !irqs_disabled())\n\t\tcond_resched();' not in ht:
+              new_ht, n = re.subn(
+                  r'\tcond_resched\(\);',
+                  '\tif (!in_atomic() && !irqs_disabled())\n\t\tcond_resched();',
+                  ht,
+                  count=1,
+              )
+              if n != 1:
+                  sys.exit(f'ERROR: cond_resched() not found in {ht_path}')
+              ht = new_ht
+
+          old_ht_alloc = 'newnode = kzalloc(sizeof(*newnode), GFP_KERNEL);'
+          new_ht_alloc = 'newnode = kzalloc(sizeof(*newnode), (in_atomic() || irqs_disabled()) ? GFP_ATOMIC : GFP_KERNEL);'
+          if new_ht_alloc not in ht:
+              if old_ht_alloc not in ht:
+                  sys.exit(f'ERROR: newnode kzalloc not found in {ht_path}')
+              ht = ht.replace(old_ht_alloc, new_ht_alloc, 1)
+
+          with open(ht_path, 'w') as f:
+              f.write(ht)
+          print(f'  ✅ Patched {ht_path} (atomic-safe hashtab_insert)')
+
+          # 3. security/selinux/ss/avtab.c: prevent GFP_KERNEL while atomic
+          # ksu_allow()/remove_avtab_node() call avtab_insert_node()/avtab_alloc() under lock.
+          av_path = 'security/selinux/ss/avtab.c'
+          with open(av_path, 'r') as f:
+              av = f.read()
+
+          av = ensure_includes(av, ['#include <linux/preempt.h>', '#include <linux/irqflags.h>'])
+          gfp_decl = '\tgfp_t ksu_gfp = (in_atomic() || irqs_disabled()) ? GFP_ATOMIC : GFP_KERNEL;\n'
+          if 'ksu_gfp' not in av:
+              old_av_decl = '\tstruct avtab_extended_perms *xperms;\n'
+              if old_av_decl not in av:
+                  sys.exit(f'ERROR: avtab_insert_node anchor not found in {av_path}')
+              av = av.replace(old_av_decl, old_av_decl + gfp_decl, 1)
+
+              for old, new in [
+                  ('kmem_cache_zalloc(avtab_node_cachep, GFP_KERNEL)',
+                   'kmem_cache_zalloc(avtab_node_cachep, ksu_gfp)'),
+                  ('kmem_cache_zalloc(avtab_xperms_cachep, GFP_KERNEL)',
+                   'kmem_cache_zalloc(avtab_xperms_cachep, ksu_gfp)'),
+                  ('flex_array_put_ptr(h->htable, hvalue, newnode,\n\t\t\t\t       GFP_KERNEL|__GFP_ZERO)',
+                   'flex_array_put_ptr(h->htable, hvalue, newnode,\n\t\t\t\t       ksu_gfp|__GFP_ZERO)'),
+              ]:
+                  if old not in av:
+                      sys.exit(f'ERROR: pattern not found in {av_path}: {old}')
+                  av = av.replace(old, new, 1)
+
+          old_av_alloc = 'GFP_KERNEL | __GFP_ZERO);'
+          new_av_alloc = '((in_atomic() || irqs_disabled()) ? GFP_ATOMIC : GFP_KERNEL) | __GFP_ZERO);'
+          if new_av_alloc not in av:
+              if old_av_alloc not in av:
+                  sys.exit(f'ERROR: avtab_alloc GFP_KERNEL not found in {av_path}')
+              av = av.replace(old_av_alloc, new_av_alloc, 1)
+
+          with open(av_path, 'w') as f:
+              f.write(av)
+          print(f'  ✅ Patched {av_path} (atomic-safe avtab_insert_node & avtab_alloc)')
+
+          # 4. KSU rules.c: sync reset_avc_cache() with latest_granting & use IRQ-safe write lock
+          rules_path = os.environ['RULES_C']
+          with open(rules_path, 'r') as f:
+              rules = f.read()
+
+          seqno_pat = re.compile(r'static u32 ksu_avc_seqno = 1;\s*u32 seqno = \+\+ksu_avc_seqno;')
+          seqno_repl = (
+              'extern u32 latest_granting;\n'
+              '\tu32 seqno;\n'
+              '\t#if defined(KSU_COMPAT_HAS_EXPORTED_POLICY_RWLOCK)\n'
+              '\t{\n'
+              '\t\textern rwlock_t policy_rwlock;\n'
+              '\t\tunsigned long ksu_seq_flags;\n'
+              '\t\twrite_lock_irqsave(&policy_rwlock, ksu_seq_flags);\n'
+              '\t\tseqno = ++latest_granting;\n'
+              '\t\twrite_unlock_irqrestore(&policy_rwlock, ksu_seq_flags);\n'
+              '\t}\n'
+              '\t#else\n'
+              '\tseqno = __sync_add_and_fetch(&latest_granting, 1);\n'
+              '\t#endif'
+          )
+          if 'extern u32 latest_granting;' not in rules:
+              rules, n = seqno_pat.subn(seqno_repl, rules, count=1)
+              if n != 1:
+                  sys.exit(f'ERROR: ksu_avc_seqno block not found in {rules_path}')
+
+          if 'write_lock_irqsave(lock, ksu_rw_flags);' not in rules:
+              rules, n_decl = re.subn(
+                  r'(\trwlock_t \*lock = ksu_get_policy_rwlock\(\);)',
+                  r'\tunsigned long ksu_rw_flags = 0;\n\1',
+                  rules,
+              )
+              rules, n_wl = re.subn(r'\twrite_lock\(lock\);', '\twrite_lock_irqsave(lock, ksu_rw_flags);', rules)
+              rules, n_wu = re.subn(r'\twrite_unlock\(lock\);', '\twrite_unlock_irqrestore(lock, ksu_rw_flags);', rules)
+              if n_decl != 2 or n_wl != 2 or n_wu != 2:
+                  sys.exit(f'ERROR: unexpected write_lock sites in {rules_path}: decl={n_decl} wl={n_wl} wu={n_wu}')
+
+          with open(rules_path, 'w') as f:
+              f.write(rules)
+          print(f'  ✅ Patched {rules_path} (latest_granting sync + write_lock_irqsave)')
+          PYEOF
+
       - name: Inject Zygisk sepolicy rules into kernel boot rules
         if: ${{ inputs.pre_patched_kernel != 'true' }}
         working-directory: kernel_source
@@ -1384,7 +1551,7 @@ jobs:
               marker = '    ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "sigkill");'
               inject = '''    ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "sigkill");
 
-              // ======== Zygisk/PIF sepolicy (kernel 4.4 compat - bypasses broken ioctl) ========
+              // ======== Zygisk/PIF sepolicy (kernel 4.4 compat) ========
               ksu_type(db, "magisk_file", "file_type");
               ksu_typeattribute(db, "magisk_file", "mlstrustedobject");
               ksu_allow(db, ALL, "magisk_file", "file", ALL);
@@ -1405,6 +1572,10 @@ jobs:
               ksu_allow(db, "zygote", "zygote", "capability", "sys_chroot");
               ksu_allow(db, "zygote", "nsfs", "file", "open");
               ksu_allow(db, "zygote", "nsfs", "file", "read");
+              ksu_type(db, "unshare_lock_file", "file_type");
+              ksu_allow(db, "zygote", "unshare_lock_file", "file", "read");
+              ksu_allow(db, "zygote", "unshare_lock_file", "file", "write");
+              ksu_allow(db, "zygote", "unshare_lock_file", "file", "lock");
               ksu_allow(db, "zygote", "zygote", "process", "ptrace");
               ksu_allow(db, "zygote", "devpts", "chr_file", ALL);
               ksu_allow(db, "zygote", "tmpfs", "file", ALL);
@@ -1449,6 +1620,10 @@ jobs:
                       '    ksu_allow(db, "zygote", "zygote", "capability", "sys_chroot");\n'
                       '    ksu_allow(db, "zygote", "nsfs", "file", "open");\n'
                       '    ksu_allow(db, "zygote", "nsfs", "file", "read");\n'
+                      '    ksu_type(db, "unshare_lock_file", "file_type");\n'
+                      '    ksu_allow(db, "zygote", "unshare_lock_file", "file", "read");\n'
+                      '    ksu_allow(db, "zygote", "unshare_lock_file", "file", "write");\n'
+                      '    ksu_allow(db, "zygote", "unshare_lock_file", "file", "lock");\n'
                       '    ksu_allow(db, "zygote", "zygote", "process", "ptrace");\n'
                       '    ksu_allow(db, "zygote", "devpts", "chr_file", ALL);\n'
                       '    ksu_allow(db, "zygote", "tmpfs", "file", ALL);\n'
@@ -1493,6 +1668,44 @@ jobs:
             grep -rn '/system/bin/ksud' ${KSU_DIR}/ | head -5
           else
             echo "  ⚠️  No files found with /data/adb/ksud path"
+          fi
+
+          # Ensure KERNEL_SU_RC also triggers `services` on zygote-start (for FBE devices)
+          # so we don't need a duplicate /system/etc/init/ksud.rc service that races with KERNEL_SU_RC.
+          KSUD_INT=""
+          for cand in "${KSU_DIR}/kernel/runtime/ksud_integration.c" "drivers/kernelsu/runtime/ksud_integration.c"; do
+            if [ -f "$cand" ]; then KSUD_INT="$cand"; break; fi
+          done
+          if [ -n "$KSUD_INT" ]; then
+            KSUD_INT="$KSUD_INT" python3 << 'PYEOF'
+          import os, sys
+
+          path = os.environ['KSUD_INT']
+          with open(path, 'r') as f:
+              src = f.read()
+
+          if '"on zygote-start\\n"' in src:
+              print('  ℹ️  KERNEL_SU_RC already has on zygote-start')
+          else:
+              marker = (
+                  '\t"on nonencrypted\\n"\n'
+                  '\t"    exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " services\\n"\n'
+                  '\t"\\n"\n'
+              )
+              if marker not in src:
+                  sys.exit(f'ERROR: on nonencrypted block not found in {path}')
+              addition = (
+                  '\t"on zygote-start\\n"\n'
+                  '\t"    exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " services\\n"\n'
+                  '\t"\\n"\n'
+              )
+              src = src.replace(marker, marker + '\n' + addition, 1)
+              with open(path, 'w') as f:
+                  f.write(src)
+              print(f'  ✅ Added on zygote-start trigger to KERNEL_SU_RC in {path}')
+          PYEOF
+          else
+            echo "  ⚠️  ksud_integration.c not found — skipping zygote-start check"
           fi
 
       - name: Fix KSU-Next header compat for kernel 4.4
@@ -2040,45 +2253,19 @@ jobs:
             echo "  ✅ ksud binary included in zip"
           fi
 
-          # === FBE Fix: Create ksud.rc + patch anykernel.sh ===
+          # === FBE Fix: Install ksud to /system/bin (no duplicate ksud.rc) ===
+          # KERNEL_SU_RC already executes /system/bin/ksud synchronously on post-fs-data,
+          # nonencrypted, zygote-start, vold.decrypt=trigger_restart_framework, and
+          # sys.boot_completed=1. Installing /system/etc/init/ksud.rc caused parallel
+          # duplicate runs of `ksud post-fs-data` (racing handle_updated_modules,
+          # load_sepolicy_rule, catch_bootlog, and zygiskd). Remove any legacy ksud.rc.
           if [ "$KSUD_AVAILABLE" = "true" ]; then
             python3 << 'PYEOF'
-          import textwrap, os
+          import textwrap
 
-          # 1. Create ksud.rc init service file
-          rc_content = textwrap.dedent("""\
-          # KernelSU Next daemon - /system/bin to bypass FBE
-          service ksud-post-fs-data /system/bin/ksud post-fs-data
-              user root
-              seclabel u:r:ksu:s0
-              oneshot
-              disabled
-          service ksud-services /system/bin/ksud services
-              user root
-              seclabel u:r:ksu:s0
-              oneshot
-              disabled
-          service ksud-boot-completed /system/bin/ksud boot-completed
-              user root
-              seclabel u:r:ksu:s0
-              oneshot
-              disabled
-          on post-fs-data
-              start ksud-post-fs-data
-          on zygote-start
-              start ksud-services
-          on property:vold.decrypt=trigger_restart_framework
-              start ksud-services
-          on property:sys.boot_completed=1
-              start ksud-boot-completed
-          """)
-          with open("AnyKernel3/ksud.rc", "w") as f:
-              f.write(rc_content)
-          print("  Created ksud.rc")
-
-          # 2. Patch anykernel.sh to install ksud+rc at flash time
+          # Patch anykernel.sh to install ksud binary + remove stale ksud.rc at flash time
           fbe_block = textwrap.dedent("""\
-          # === FBE Fix: Install ksud to /system/bin ===
+          # === FBE Fix: Install ksud to /system/bin & remove duplicate ksud.rc ===
           ui_print " ";
           ui_print "Installing ksud to /system...";
           mount /system 2>/dev/null;
@@ -2096,17 +2283,15 @@ jobs:
             chmod 755 $SYSBIN/ksud;
             chown 0:2000 $SYSBIN/ksud;
             chcon u:object_r:system_file:s0 $SYSBIN/ksud;
-            mkdir -p $SYSINIT;
-            cp -f $AKHOME/ksud.rc $SYSINIT/ksud.rc;
-            chmod 644 $SYSINIT/ksud.rc;
-            chown 0:0 $SYSINIT/ksud.rc;
-            chcon u:object_r:system_file:s0 $SYSINIT/ksud.rc;
+            if [ -f "$SYSINIT/ksud.rc" ]; then
+              rm -f "$SYSINIT/ksud.rc";
+              ui_print "  removed stale $SYSINIT/ksud.rc (fixes double-exec race)";
+            fi;
             mkdir -p /data/adb;
             cp -f $AKHOME/ksud /data/adb/ksud;
             chmod 755 /data/adb/ksud;
             chown 0:0 /data/adb/ksud;
             ui_print "  ksud -> $SYSBIN/ksud (system_file context)";
-            ui_print "  init.rc -> $SYSINIT/ksud.rc";
           else
             ui_print "  WARNING: /system/bin not found";
           fi;
@@ -2121,7 +2306,7 @@ jobs:
               content = content.replace("flash_boot;", fbe_block + "\nflash_boot;")
               with open(aksh, "w") as f:
                   f.write(content)
-              print("  Patched anykernel.sh with FBE fix")
+              print("  Patched anykernel.sh with FBE fix (no duplicate ksud.rc)")
           else:
               print("  WARNING: flash_boot; not found in anykernel.sh")
           PYEOF
